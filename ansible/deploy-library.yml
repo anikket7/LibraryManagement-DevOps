@@ -1,0 +1,283 @@
+
+---
+- name: Deploy GitHub Library Management System
+  hosts: library_worker
+  become: true
+
+  vars_prompt:
+    - name: librarian_email
+      prompt: "Enter librarian email"
+      private: false
+
+    - name: librarian_password
+      prompt: "Enter librarian password"
+      private: true
+
+  vars:
+    app_user: libraryapp
+    app_group: www-data
+    app_dir: /opt/library-management-system
+    github_source: "{{ playbook_dir }}/../application"
+  pre_tasks:
+    - name: Verify GitHub application source exists on Master
+      ansible.builtin.stat:
+        path: "{{ github_source }}/app.py"
+      register: github_app
+      delegate_to: localhost
+      become: false
+
+    - name: Stop if GitHub source is missing
+      ansible.builtin.assert:
+        that:
+          - github_app.stat.exists
+        fail_msg: "GitHub application source not found on Master."
+
+  tasks:
+    - name: Install required system packages
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - openssl
+          - python3
+          - python3-venv
+          - python3-pip
+          - apache2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Download MongoDB signing key
+      ansible.builtin.get_url:
+        url: https://pgp.mongodb.com/server-8.0.asc
+        dest: /tmp/mongodb-server-8.0.asc
+        mode: '0644'
+
+    - name: Convert MongoDB signing key
+      ansible.builtin.command:
+        cmd: gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg /tmp/mongodb-server-8.0.asc
+        creates: /usr/share/keyrings/mongodb-server-8.0.gpg
+
+    - name: Add MongoDB repository
+      ansible.builtin.apt_repository:
+        repo: "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.0 multiverse"
+        filename: mongodb-org-8.0
+        state: present
+
+    - name: Install MongoDB
+      ansible.builtin.apt:
+        name: mongodb-org
+        state: present
+        update_cache: true
+
+    - name: Enable and start MongoDB
+      ansible.builtin.systemd:
+        name: mongod
+        state: started
+        enabled: true
+
+    - name: Stop existing library application
+      ansible.builtin.systemd:
+        name: library-management
+        state: stopped
+
+    - name: Remove old application files
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: absent
+
+    - name: Create application group
+      ansible.builtin.group:
+        name: "{{ app_group }}"
+        state: present
+
+    - name: Create application user
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        group: "{{ app_group }}"
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ app_dir }}"
+        create_home: false
+
+    - name: Create application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: '0755'
+
+    - name: Copy GitHub application files
+      ansible.builtin.copy:
+        src: "{{ github_source }}/"
+        dest: "{{ app_dir }}/"
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: '0644'
+        directory_mode: '0755'
+
+    - name: Remove Git metadata from deployed application
+      ansible.builtin.file:
+        path: "{{ app_dir }}/.git"
+        state: absent
+    - name: Create Python virtual environment
+      ansible.builtin.command:
+        cmd: python3 -m venv "{{ app_dir }}/venv"
+        creates: "{{ app_dir }}/venv/bin/python"
+
+    - name: Install Python requirements
+      ansible.builtin.pip:
+        requirements: "{{ app_dir }}/requirements.txt"
+        virtualenv: "{{ app_dir }}/venv"
+
+    - name: Install Gunicorn
+      ansible.builtin.pip:
+        name: gunicorn
+        virtualenv: "{{ app_dir }}/venv"
+
+    - name: Ensure environment file exists
+      ansible.builtin.file:
+        path: /etc/library-management.env
+        state: touch
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Generate SECRET_KEY if missing
+      ansible.builtin.shell:
+        cmd: |
+          if ! grep -q '^SECRET_KEY=' /etc/library-management.env; then
+            printf 'SECRET_KEY=%s\n' "$(openssl rand -hex 32)" >> /etc/library-management.env
+            echo SECRET_KEY_ADDED
+          fi
+      register: secret_key_result
+      changed_when: "'SECRET_KEY_ADDED' in secret_key_result.stdout"
+      no_log: true
+
+    - name: Configure librarian email
+      ansible.builtin.lineinfile:
+        path: /etc/library-management.env
+        regexp: '^DEFAULT_LIBRARIAN_EMAIL='
+        line: "DEFAULT_LIBRARIAN_EMAIL={{ librarian_email }}"
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Configure librarian password
+      ansible.builtin.lineinfile:
+        path: /etc/library-management.env
+        regexp: '^DEFAULT_LIBRARIAN_PASSWORD='
+        line: "DEFAULT_LIBRARIAN_PASSWORD={{ librarian_password }}"
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+
+    - name: Configure librarian name
+      ansible.builtin.lineinfile:
+        path: /etc/library-management.env
+        regexp: '^DEFAULT_LIBRARIAN_NAME='
+        line: 'DEFAULT_LIBRARIAN_NAME=Librarian'
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Set environment file permissions
+      ansible.builtin.file:
+        path: /etc/library-management.env
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Create systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/library-management.service
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Library Management Flask Application
+          After=network.target mongod.service
+          Requires=mongod.service
+
+          [Service]
+          User=libraryapp
+          Group=www-data
+          WorkingDirectory=/opt/library-management-system
+          EnvironmentFile=/etc/library-management.env
+          ExecStart=/opt/library-management-system/venv/bin/gunicorn --workers 2 --bind 127.0.0.1:8000 app:app
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart library application
+
+    - name: Enable and start library application
+      ansible.builtin.systemd:
+        name: library-management
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Enable Apache proxy modules
+      community.general.apache2_module:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - proxy
+        - proxy_http
+
+    - name: Configure Apache reverse proxy
+      ansible.builtin.copy:
+        dest: /etc/apache2/sites-available/library-management.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          <VirtualHost *:80>
+              ServerName devops-worker
+              ProxyPreserveHost On
+              ProxyPass / http://127.0.0.1:8000/
+              ProxyPassReverse / http://127.0.0.1:8000/
+              ErrorLog ${APACHE_LOG_DIR}/library-management-error.log
+              CustomLog ${APACHE_LOG_DIR}/library-management-access.log combined
+          </VirtualHost>
+      notify: Reload Apache
+
+    - name: Disable Apache default site
+      ansible.builtin.command:
+        cmd: a2dissite 000-default
+        removes: /etc/apache2/sites-enabled/000-default.conf
+
+    - name: Enable library management site
+      ansible.builtin.command:
+        cmd: a2ensite library-management
+        creates: /etc/apache2/sites-enabled/library-management.conf
+      notify: Reload Apache
+
+    - name: Validate Apache configuration
+      ansible.builtin.command:
+        cmd: apache2ctl configtest
+      changed_when: false
+
+    - name: Enable and start Apache
+      ansible.builtin.systemd:
+        name: apache2
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Restart library application
+      ansible.builtin.systemd:
+        name: library-management
+        state: restarted
+        daemon_reload: true
+
+    - name: Reload Apache
+      ansible.builtin.systemd:
+        name: apache2
+        state: reloaded
